@@ -40,16 +40,23 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import com.remotwrt.bot.data.CommandInfo
 import com.remotwrt.bot.data.DeviceInfo
+import com.remotwrt.bot.data.EndpointType
 import com.remotwrt.bot.data.LuciActionException
 import com.remotwrt.bot.data.LuciAuthException
 import com.remotwrt.bot.data.LuciClient
 import com.remotwrt.bot.data.Prefs
 import com.remotwrt.bot.data.RemotbotStatus
+import com.remotwrt.bot.data.isValidHttpUrl
+import com.remotwrt.bot.data.normalizeEndpointUrl
 import com.remotwrt.bot.ui.theme.RemotWRTBotTheme
 import com.remotwrt.bot.work.MonitorScheduler
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.withContext
 
 class MainActivity : ComponentActivity() {
@@ -275,9 +282,16 @@ fun SetupScreen(prefs: Prefs, onLoggedIn: () -> Unit) {
         Spacer(Modifier.height(20.dp))
         Button(
             onClick = {
+                val normalized = normalizeEndpointUrl(baseUrl)
+                if (!isValidHttpUrl(normalized)) {
+                    error = "URL server harus diawali http:// atau https:// dengan host yang valid."
+                    return@Button
+                }
                 error = null
                 loading = true
-                prefs.baseUrl = baseUrl
+                prefs.cloudflareUrl = normalized
+                prefs.activeEndpoint = EndpointType.CLOUDFLARE
+                prefs.baseUrl = normalized
                 prefs.username = username
                 prefs.password = password
             },
@@ -2442,18 +2456,149 @@ fun LogsTabContent(prefs: Prefs) {
 
 // ==================== Settings tab ====================
 
+private enum class EndpointProbeStatus {
+    CHECKING,
+    ONLINE,
+    OFFLINE
+}
+
 @Composable
 fun SettingsTabContent(prefs: Prefs, onLogout: () -> Unit) {
     val context = androidx.compose.ui.platform.LocalContext.current
-    val scope = androidx.compose.runtime.rememberCoroutineScope()
+    val scope = rememberCoroutineScope()
 
-    var baseUrl by remember { mutableStateOf(prefs.baseUrl) }
+    var cloudflareUrl by remember { mutableStateOf(prefs.cloudflareUrl) }
+    var localIpUrl by remember { mutableStateOf(prefs.localIpUrl) }
+    var tailscaleIpUrl by remember { mutableStateOf(prefs.tailscaleIpUrl) }
+    var activeEndpoint by remember { mutableStateOf(prefs.activeEndpoint) }
+
     var username by remember { mutableStateOf(prefs.username) }
     var password by remember { mutableStateOf(prefs.password) }
     var saving by remember { mutableStateOf(false) }
+    var switching by remember { mutableStateOf(false) }
     var saveMessage by remember { mutableStateOf<String?>(null) }
     var saveError by remember { mutableStateOf<String?>(null) }
     var confirmLogout by remember { mutableStateOf(false) }
+    var refreshTick by remember { mutableIntStateOf(0) }
+
+    val endpointStatuses = remember {
+        mutableStateMapOf(
+            EndpointType.CLOUDFLARE to EndpointProbeStatus.CHECKING,
+            EndpointType.LOCAL to EndpointProbeStatus.CHECKING,
+            EndpointType.TAILSCALE to EndpointProbeStatus.CHECKING
+        )
+    }
+
+    fun urlFor(type: EndpointType): String = when (type) {
+        EndpointType.CLOUDFLARE -> cloudflareUrl
+        EndpointType.LOCAL -> localIpUrl
+        EndpointType.TAILSCALE -> tailscaleIpUrl
+    }
+
+    fun setUrlFor(type: EndpointType, value: String) {
+        when (type) {
+            EndpointType.CLOUDFLARE -> cloudflareUrl = value
+            EndpointType.LOCAL -> localIpUrl = value
+            EndpointType.TAILSCALE -> tailscaleIpUrl = value
+        }
+    }
+
+    fun validateAllNonBlankUrls(): String? {
+        for (type in EndpointType.entries) {
+            val raw = urlFor(type)
+            if (raw.isNotBlank() && !isValidHttpUrl(raw)) {
+                return "URL ${type.label} tidak valid. Gunakan format http://... atau https://..."
+            }
+        }
+        return null
+    }
+
+    fun persistConfiguredUrls() {
+        prefs.cloudflareUrl = cloudflareUrl
+        prefs.localIpUrl = localIpUrl
+        prefs.tailscaleIpUrl = tailscaleIpUrl
+    }
+
+    fun selectEndpoint(target: EndpointType) {
+        if (saving || switching || target == activeEndpoint) return
+        val targetUrl = urlFor(target)
+        if (targetUrl.isBlank()) {
+            saveError = "Isi ${target.label} terlebih dahulu sebelum mengaktifkan."
+            saveMessage = null
+            return
+        }
+        if (!isValidHttpUrl(targetUrl)) {
+            saveError = "URL ${target.label} tidak valid. Gunakan http:// atau https://."
+            saveMessage = null
+            return
+        }
+        if (username.isBlank() || password.isBlank()) {
+            saveError = "Username dan password wajib diisi."
+            saveMessage = null
+            return
+        }
+        val validationErr = validateAllNonBlankUrls()
+        if (validationErr != null) {
+            saveError = validationErr
+            saveMessage = null
+            return
+        }
+
+        saveError = null
+        saveMessage = null
+        switching = true
+        persistConfiguredUrls()
+
+        scope.launch {
+            try {
+                LuciClient(prefs).switchEndpoint(target, targetUrl, username, password)
+                activeEndpoint = target
+                endpointStatuses[target] = EndpointProbeStatus.ONLINE
+                saveMessage = "Endpoint aktif diubah ke ${target.label} dan berhasil terhubung."
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                endpointStatuses[target] = EndpointProbeStatus.OFFLINE
+                saveError = "Gagal beralih ke ${target.label}: ${e.message}. Tetap memakai ${activeEndpoint.label}."
+            } finally {
+                switching = false
+            }
+        }
+    }
+
+    LaunchedEffect(refreshTick) {
+        val snapshot = EndpointType.entries.associateWith { urlFor(it) }
+        val credsUser = username
+        val credsPass = password
+        EndpointType.entries.forEach { type ->
+            val raw = snapshot[type].orEmpty()
+            endpointStatuses[type] = if (isValidHttpUrl(raw)) {
+                EndpointProbeStatus.CHECKING
+            } else {
+                EndpointProbeStatus.OFFLINE
+            }
+        }
+        val client = LuciClient(prefs)
+        supervisorScope {
+            EndpointType.entries.map { type ->
+                val raw = snapshot[type].orEmpty()
+                async {
+                    if (!isValidHttpUrl(raw)) {
+                        endpointStatuses[type] = EndpointProbeStatus.OFFLINE
+                    } else {
+                        val reachable = client.testConnectivity(raw, credsUser, credsPass)
+                        endpointStatuses[type] = if (reachable) {
+                            EndpointProbeStatus.ONLINE
+                        } else {
+                            EndpointProbeStatus.OFFLINE
+                        }
+                    }
+                }
+            }.awaitAll()
+        }
+    }
+
+    val isRefreshing = endpointStatuses.values.any { it == EndpointProbeStatus.CHECKING }
 
     Column(
         modifier = Modifier
@@ -2461,17 +2606,179 @@ fun SettingsTabContent(prefs: Prefs, onLogout: () -> Unit) {
             .verticalScroll(rememberScrollState())
             .padding(20.dp)
     ) {
-        Text("Cloudflare Connection Setup", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-        Spacer(Modifier.height(16.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    "Koneksi Router",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold
+                )
+                Text(
+                    "Pilih endpoint aktif dan pantau status koneksi",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            OutlinedButton(
+                onClick = { refreshTick++ },
+                enabled = !isRefreshing && !saving && !switching,
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+            ) {
+                if (isRefreshing) {
+                    CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+                } else {
+                    Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                }
+                Spacer(Modifier.width(6.dp))
+                Text(if (isRefreshing) "Mengecek..." else "Cek Status")
+            }
+        }
 
-        OutlinedTextField(
-            value = baseUrl,
-            onValueChange = { baseUrl = it },
-            label = { Text("Router API URL (LuCI)") },
-            singleLine = true,
-            modifier = Modifier.fillMaxWidth()
-        )
-        Spacer(Modifier.height(12.dp))
+        Spacer(Modifier.height(14.dp))
+
+        EndpointType.entries.forEach { type ->
+            val rawUrl = urlFor(type)
+            val isSelected = activeEndpoint == type
+            val probeStatus = endpointStatuses[type] ?: EndpointProbeStatus.OFFLINE
+            val urlInvalid = rawUrl.isNotBlank() && !isValidHttpUrl(rawUrl)
+
+            ElevatedCard(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 12.dp),
+                colors = CardDefaults.elevatedCardColors(
+                    containerColor = if (isSelected) {
+                        MaterialTheme.colorScheme.primary.copy(alpha = 0.08f)
+                    } else {
+                        MaterialTheme.colorScheme.surface
+                    }
+                )
+            ) {
+                Column(modifier = Modifier.padding(14.dp)) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable(enabled = !saving && !switching) { selectEndpoint(type) },
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            RadioButton(
+                                selected = isSelected,
+                                onClick = { selectEndpoint(type) },
+                                enabled = !saving && !switching
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            Column {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text(
+                                        type.label,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                    if (isSelected) {
+                                        Spacer(Modifier.width(8.dp))
+                                        Surface(
+                                            color = MaterialTheme.colorScheme.primary.copy(alpha = 0.16f),
+                                            contentColor = MaterialTheme.colorScheme.primary,
+                                            shape = MaterialTheme.shapes.small
+                                        ) {
+                                            Text(
+                                                "Aktif",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontWeight = FontWeight.SemiBold,
+                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            when {
+                                probeStatus == EndpointProbeStatus.CHECKING -> {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(8.dp)
+                                            .background(
+                                                com.remotwrt.bot.ui.theme.RemotAmber,
+                                                shape = androidx.compose.foundation.shape.CircleShape
+                                            )
+                                    )
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(
+                                        "Mengecek...",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = com.remotwrt.bot.ui.theme.RemotAmber,
+                                        fontWeight = FontWeight.Medium
+                                    )
+                                }
+                                probeStatus == EndpointProbeStatus.ONLINE -> {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(8.dp)
+                                            .background(
+                                                com.remotwrt.bot.ui.theme.RemotGreen,
+                                                shape = androidx.compose.foundation.shape.CircleShape
+                                            )
+                                    )
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(
+                                        "Online",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = com.remotwrt.bot.ui.theme.RemotGreen,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                }
+                                else -> {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(8.dp)
+                                            .background(
+                                                com.remotwrt.bot.ui.theme.RemotRed,
+                                                shape = androidx.compose.foundation.shape.CircleShape
+                                            )
+                                    )
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(
+                                        if (rawUrl.isBlank()) "Belum diisi" else "Offline",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = com.remotwrt.bot.ui.theme.RemotRed,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedTextField(
+                        value = rawUrl,
+                        onValueChange = { setUrlFor(type, it) },
+                        label = { Text("URL ${type.label}") },
+                        placeholder = { Text(type.hint) },
+                        isError = urlInvalid,
+                        supportingText = if (urlInvalid) {
+                            { Text("Harus diawali http:// atau https:// dengan host valid") }
+                        } else {
+                            null
+                        },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            }
+        }
+
+        Spacer(Modifier.height(4.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.fillMaxWidth()) {
             OutlinedTextField(
                 value = username,
@@ -2500,30 +2807,46 @@ fun SettingsTabContent(prefs: Prefs, onLogout: () -> Unit) {
         }
 
         Spacer(Modifier.height(20.dp))
+        val activeUrlValue = urlFor(activeEndpoint)
         Button(
             onClick = {
+                val validationErr = validateAllNonBlankUrls()
+                if (validationErr != null) {
+                    saveError = validationErr
+                    saveMessage = null
+                    return@Button
+                }
+                if (activeUrlValue.isBlank()) {
+                    saveError = "URL untuk endpoint aktif (${activeEndpoint.label}) wajib diisi."
+                    saveMessage = null
+                    return@Button
+                }
+
                 saveError = null
                 saveMessage = null
                 saving = true
-                prefs.baseUrl = baseUrl
-                prefs.username = username
-                prefs.password = password
+                persistConfiguredUrls()
+
                 scope.launch {
-                    withContext(Dispatchers.IO) {
-                        try {
-                            LuciClient(prefs).login()
-                            withContext(Dispatchers.Main) { saveMessage = "Berhasil terhubung." }
-                        } catch (e: Exception) {
-                            withContext(Dispatchers.Main) { saveError = "Gagal terhubung: ${e.message}" }
-                        }
+                    try {
+                        LuciClient(prefs).switchEndpoint(activeEndpoint, activeUrlValue, username, password)
+                        endpointStatuses[activeEndpoint] = EndpointProbeStatus.ONLINE
+                        saveMessage = "Berhasil terhubung via ${activeEndpoint.label}."
+                        refreshTick++
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        endpointStatuses[activeEndpoint] = EndpointProbeStatus.OFFLINE
+                        saveError = "Gagal terhubung: ${e.message}"
+                    } finally {
+                        saving = false
                     }
-                    saving = false
                 }
             },
-            enabled = !saving && baseUrl.isNotBlank() && username.isNotBlank() && password.isNotBlank(),
+            enabled = !saving && !switching && activeUrlValue.isNotBlank() && username.isNotBlank() && password.isNotBlank(),
             modifier = Modifier.fillMaxWidth()
         ) {
-            if (saving) {
+            if (saving || switching) {
                 CircularProgressIndicator(
                     modifier = Modifier.size(16.dp),
                     strokeWidth = 2.dp,
@@ -2534,7 +2857,13 @@ fun SettingsTabContent(prefs: Prefs, onLogout: () -> Unit) {
                 Icon(Icons.Filled.CloudDone, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(Modifier.width(6.dp))
             }
-            Text(if (saving) "Menghubungkan..." else "Save & Connect")
+            Text(
+                when {
+                    switching -> "Beralih endpoint..."
+                    saving -> "Menghubungkan..."
+                    else -> "Save & Connect"
+                }
+            )
         }
 
         Spacer(Modifier.height(12.dp))
