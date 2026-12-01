@@ -2648,6 +2648,10 @@ fun InterfaceTabContent(prefs: Prefs) {
     var error by remember { mutableStateOf<String?>(null) }
     var loading by remember { mutableStateOf(false) }
     var refreshTick by remember { mutableStateOf(0) }
+    var showWanRestartConfirm by remember { mutableStateOf(false) }
+    var showWanStopConfirm by remember { mutableStateOf(false) }
+    var actionResult by remember { mutableStateOf<String?>(null) }
+    val scope = rememberCoroutineScope()
 
     suspend fun reload() {
         loading = true
@@ -2734,6 +2738,33 @@ fun InterfaceTabContent(prefs: Prefs) {
                     Text("Up", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }
+            Spacer(Modifier.height(10.dp))
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                OutlinedButton(
+                    onClick = { showWanRestartConfirm = true },
+                    enabled = !loading,
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        contentColor = com.remotwrt.bot.ui.theme.RemotBlue
+                    ),
+                    border = BorderStroke(1.dp, com.remotwrt.bot.ui.theme.RemotBlue),
+                    shape = RoundedCornerShape(8.dp)
+                ) {
+                    Icon(Icons.Filled.RestartAlt, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Restart WAN")
+                }
+                OutlinedButton(
+                    onClick = { showWanStopConfirm = true },
+                    enabled = !loading,
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = com.remotwrt.bot.ui.theme.RemotRed),
+                    border = BorderStroke(1.dp, com.remotwrt.bot.ui.theme.RemotRed),
+                    shape = RoundedCornerShape(8.dp)
+                ) {
+                    Icon(Icons.Filled.StopCircle, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Hentikan")
+                }
+            }
         }
 
         Spacer(Modifier.height(12.dp))
@@ -2766,10 +2797,98 @@ fun InterfaceTabContent(prefs: Prefs) {
                     )
                 }
                 Column(horizontalAlignment = Alignment.End) {
-                    // status only, toggle lives in Logs tab
+                    OutlinedButton(
+                        onClick = {
+                            scope.launch {
+                                try {
+                                    val res = LuciClient(prefs).restartJakwifi()
+                                    jakwifiEnabled = res.enabled
+                                    jakwifiRunning = res.running
+                                    refreshTick++
+                                    actionResult = res.message
+                                } catch (_: Exception) {
+                                    actionResult = null
+                                }
+                            }
+                        },
+                        enabled = !loading,
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            contentColor = com.remotwrt.bot.ui.theme.RemotBlue
+                        ),
+                        border = BorderStroke(1.dp, com.remotwrt.bot.ui.theme.RemotBlue),
+                        shape = RoundedCornerShape(8.dp)
+                    ) {
+                        Icon(Icons.Filled.RestartAlt, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Restart JakWifi")
+                    }
                 }
             }
+            actionResult?.let { msg ->
+                Spacer(Modifier.height(8.dp))
+                Text(msg, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
         }
+    }
+
+    if (showWanRestartConfirm) {
+        AlertDialog(
+            onDismissRequest = { showWanRestartConfirm = false },
+            title = { Text("Restart WAN?") },
+            text = { Text("Koneksi internet akan terputus sebentar. Device lain jaringan akan terputus hingga WAN menyala kembali.") },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showWanRestartConfirm = false
+                        scope.launch {
+                            try {
+                                val msg = LuciClient(prefs).controlWan("restart")
+                                actionResult = msg
+                                refreshTick++
+                            } catch (_: Exception) {
+                                actionResult = null
+                            }
+                        }
+                    },
+                    colors = ButtonDefaults.textButtonColors(
+                        contentColor = com.remotwrt.bot.ui.theme.RemotRed
+                    )
+                ) { Text("Restart") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showWanRestartConfirm = false }) { Text("Batal") }
+            }
+        )
+    }
+
+    if (showWanStopConfirm) {
+        AlertDialog(
+            onDismissRequest = { showWanStopConfirm = false },
+            title = { Text("Stop WAN?") },
+            text = { Text("PERINGATAN: Internet pada router akan terputus. Akses dari luar (termasuk app ini) akan hilang hingga WAN dinyalakan kembali.") },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showWanStopConfirm = false
+                        scope.launch {
+                            try {
+                                val msg = LuciClient(prefs).controlWan("stop")
+                                actionResult = msg
+                                refreshTick++
+                            } catch (_: Exception) {
+                                actionResult = null
+                            }
+                        }
+                    },
+                    colors = ButtonDefaults.textButtonColors(
+                        contentColor = com.remotwrt.bot.ui.theme.RemotRed
+                    )
+                ) { Text("Hentikan") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showWanStopConfirm = false }) { Text("Batal") }
+            }
+        )
     }
 }
 

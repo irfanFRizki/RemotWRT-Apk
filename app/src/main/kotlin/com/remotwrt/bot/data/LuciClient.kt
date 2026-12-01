@@ -193,6 +193,8 @@ class LuciClient(private val prefs: Prefs) {
     private fun logsUrl() = "${prefs.baseUrl}/cgi-bin/luci/admin/services/remotbot/logs"
     private fun jakwifiLogUrl() = "${prefs.baseUrl}/cgi-bin/luci/admin/services/remotbot/jakwifi_log"
     private fun jakwifiAutologinUrl() = "${prefs.baseUrl}/cgi-bin/luci/admin/services/remotbot/jakwifi_autologin"
+    private fun wanControlUrl() = "${prefs.baseUrl}/cgi-bin/luci/admin/services/remotbot/wan_control"
+    private fun jakwifiRestartUrl() = "${prefs.baseUrl}/cgi-bin/luci/admin/services/remotbot/jakwifi_restart"
     private fun adguardOverviewUrl() = "${prefs.baseUrl}/cgi-bin/luci/admin/services/remotbot/adguard_overview"
     private fun adguardProtectionUrl() = "${prefs.baseUrl}/cgi-bin/luci/admin/services/remotbot/adguard_protection"
     private fun adguardQuerylogUrl() = "${prefs.baseUrl}/cgi-bin/luci/admin/services/remotbot/adguard_querylog"
@@ -448,6 +450,30 @@ class LuciClient(private val prefs: Prefs) {
         val json = withSession { postRaw(jakwifiAutologinUrl(), form) }
         if (!json.optBoolean("ok", false)) {
             throw LuciActionException(json.optString("error", "Gagal mengubah status JakWifi auto-login"))
+        }
+        return JakwifiAutologinResult(
+            enabled = json.optBoolean("enabled", false),
+            running = json.optBoolean("running", false),
+            message = json.optString("message", "")
+        )
+    }
+
+    /** WAN action must be "restart" or "stop". */
+    fun controlWan(action: String): String {
+        require(action == "restart" || action == "stop")
+        val form = FormBody.Builder().add("action", action).build()
+        val json = withSession { postRaw(wanControlUrl(), form) }
+        if (!json.optBoolean("ok", false)) {
+            throw LuciActionException(json.optString("error", "Gagal mengubah WAN"))
+        }
+        return json.optString("message", "")
+    }
+
+    /** Restarts JakWifi by disabling and re-enabling its cron entry. */
+    fun restartJakwifi(): JakwifiAutologinResult {
+        val json = withSession { postRaw(jakwifiRestartUrl(), FormBody.Builder().build()) }
+        if (!json.optBoolean("ok", false)) {
+            throw LuciActionException(json.optString("error", "Gagal merestart JakWifi"))
         }
         return JakwifiAutologinResult(
             enabled = json.optBoolean("enabled", false),
