@@ -11,6 +11,9 @@ enum class EndpointType(val label: String, val hint: String) {
     TAILSCALE("IP Tailscale", "http://100.x.x.x");
 
     companion object {
+        /** Automatic failover priority: Local IP > Tailscale IP > Cloudflare URL. */
+        val AUTO_PRIORITY: List<EndpointType> = listOf(LOCAL, TAILSCALE, CLOUDFLARE)
+
         fun fromName(raw: String?): EndpointType =
             entries.firstOrNull { it.name == raw } ?: CLOUDFLARE
     }
@@ -84,6 +87,37 @@ class Prefs(context: Context) {
             EndpointType.LOCAL -> localIpUrl = url
             EndpointType.TAILSCALE -> tailscaleIpUrl = url
         }
+    }
+
+    fun saveEndpointUrls(cloudflare: String, localIp: String, tailscaleIp: String) {
+        prefs.edit()
+            .putString("cloudflare_url", normalizeEndpointUrl(cloudflare))
+            .putString("local_ip_url", normalizeEndpointUrl(localIp))
+            .putString("tailscale_ip_url", normalizeEndpointUrl(tailscaleIp))
+            .apply()
+    }
+
+    fun saveActiveConnection(
+        endpoint: EndpointType,
+        normalizedUrl: String,
+        username: String,
+        password: String,
+        cookie: String
+    ) {
+        val cleanUrl = normalizeEndpointUrl(normalizedUrl)
+        val editor = prefs.edit()
+        when (endpoint) {
+            EndpointType.CLOUDFLARE -> editor.putString("cloudflare_url", cleanUrl)
+            EndpointType.LOCAL -> editor.putString("local_ip_url", cleanUrl)
+            EndpointType.TAILSCALE -> editor.putString("tailscale_ip_url", cleanUrl)
+        }
+        editor
+            .putString("active_endpoint", endpoint.name)
+            .putString("base_url", cleanUrl)
+            .putString("username", username)
+            .putString("password", password)
+            .putString("cookie", cookie)
+            .apply()
     }
 
     var terminalUrl: String

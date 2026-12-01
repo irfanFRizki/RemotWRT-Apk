@@ -40,6 +40,8 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import com.remotwrt.bot.data.CommandInfo
 import com.remotwrt.bot.data.DeviceInfo
+import com.remotwrt.bot.data.EndpointProbeStatus
+import com.remotwrt.bot.data.EndpointSelector
 import com.remotwrt.bot.data.EndpointType
 import com.remotwrt.bot.data.LuciActionException
 import com.remotwrt.bot.data.LuciAuthException
@@ -57,6 +59,8 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.supervisorScope
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 class MainActivity : ComponentActivity() {
@@ -109,29 +113,88 @@ private enum class Screen { SETUP, MAIN }
 
 private enum class BottomTab { HOME, DEVICES, MEMORY, ADGUARD, LOGS, SETTINGS }
 
+private val endpointSwitchMutex = Mutex()
+
 @Composable
 private fun MainScaffold(prefs: Prefs, onLogout: () -> Unit) {
     var tab by remember { mutableStateOf(BottomTab.HOME) }
+    var activeBaseUrl by remember { mutableStateOf(prefs.baseUrl) }
+
+    // On app launch, probe configured endpoints and auto-switch to the
+    // highest-priority online endpoint (LOCAL > TAILSCALE > CLOUDFLARE).
+    LaunchedEffect(Unit) {
+        if (!prefs.isConfigured) return@LaunchedEffect
+        val snapshot = EndpointType.AUTO_PRIORITY.associateWith { prefs.endpointUrl(it) }
+        val user = prefs.username
+        val pass = prefs.password
+        if (user.isBlank() || pass.isBlank()) return@LaunchedEffect
+
+        val client = LuciClient(prefs)
+        val statuses = mutableMapOf<EndpointType, EndpointProbeStatus>()
+        supervisorScope {
+            EndpointType.AUTO_PRIORITY.map { type ->
+                async {
+                    val raw = snapshot[type].orEmpty()
+                    val reachable = if (isValidHttpUrl(raw)) {
+                        client.testConnectivity(raw, user, pass)
+                    } else {
+                        false
+                    }
+                    type to if (reachable) EndpointProbeStatus.ONLINE else EndpointProbeStatus.OFFLINE
+                }
+            }.awaitAll().forEach { (type, st) -> statuses[type] = st }
+        }
+
+        endpointSwitchMutex.withLock {
+            while (true) {
+                val best = EndpointSelector.selectBestEndpoint(statuses, snapshot) ?: break
+                val bestUrl = snapshot[best].orEmpty()
+                if (!EndpointSelector.shouldSwitch(
+                        best = best,
+                        currentActive = prefs.activeEndpoint,
+                        bestUrl = bestUrl,
+                        persistedBaseUrl = prefs.baseUrl,
+                        hasCookie = prefs.cookie.isNotBlank()
+                    )
+                ) {
+                    break
+                }
+                try {
+                    client.switchEndpoint(best, bestUrl, user, pass)
+                    activeBaseUrl = prefs.baseUrl
+                    break
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    statuses[best] = EndpointProbeStatus.OFFLINE
+                }
+            }
+        }
+    }
 
     Scaffold(
-        topBar = { AppHeader(tab, prefs) },
+        topBar = { AppHeader(tab, activeBaseUrl) },
         bottomBar = { AppBottomNav(current = tab, onSelect = { tab = it }) }
     ) { padding ->
         Box(modifier = Modifier.padding(padding).fillMaxSize()) {
             when (tab) {
-                BottomTab.HOME -> HomeTabContent(prefs)
+                BottomTab.HOME -> HomeTabContent(prefs, activeBaseUrl)
                 BottomTab.DEVICES -> DevicesTabContent(prefs)
                 BottomTab.MEMORY -> MemoryTabContent(prefs)
                 BottomTab.ADGUARD -> AdguardTabContent(prefs)
                 BottomTab.LOGS -> LogsTabContent(prefs)
-                BottomTab.SETTINGS -> SettingsTabContent(prefs, onLogout = onLogout)
+                BottomTab.SETTINGS -> SettingsTabContent(
+                    prefs = prefs,
+                    onLogout = onLogout,
+                    onConnectionChanged = { activeBaseUrl = prefs.baseUrl }
+                )
             }
         }
     }
 }
 
 @Composable
-private fun AppHeader(tab: BottomTab, prefs: Prefs) {
+private fun AppHeader(tab: BottomTab, activeBaseUrl: String) {
     val (title, subtitleFallback) = when (tab) {
         BottomTab.HOME -> "RemotWRT Bot" to "Aman"
         BottomTab.DEVICES -> "Perangkat Jaringan" to "Kelola Device"
@@ -140,8 +203,8 @@ private fun AppHeader(tab: BottomTab, prefs: Prefs) {
         BottomTab.LOGS -> "Log Sistem" to "logread router"
         BottomTab.SETTINGS -> "Preferensi" to "Konfigurasi Aplikasi"
     }
-    val domain = remember(prefs.baseUrl) {
-        prefs.baseUrl.removePrefix("https://").removePrefix("http://").trimEnd('/')
+    val domain = remember(activeBaseUrl) {
+        activeBaseUrl.removePrefix("https://").removePrefix("http://").trimEnd('/')
     }
     Surface(color = MaterialTheme.colorScheme.background) {
         Row(
@@ -326,13 +389,13 @@ fun SetupScreen(prefs: Prefs, onLoggedIn: () -> Unit) {
 
 
 @Composable
-private fun HomeTabContent(prefs: Prefs) {
+private fun HomeTabContent(prefs: Prefs, activeBaseUrl: String) {
     var status by remember { mutableStateOf<RemotbotStatus?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
     var refreshTick by remember { mutableStateOf(0) }
 
-    // Auto-refresh every 10s while Home is on screen.
-    LaunchedEffect(refreshTick) {
+    // Auto-refresh every 10s while Home is on screen (and immediately if activeBaseUrl switches).
+    LaunchedEffect(refreshTick, activeBaseUrl) {
         while (true) {
             withContext(Dispatchers.IO) {
                 try {
@@ -341,6 +404,8 @@ private fun HomeTabContent(prefs: Prefs) {
                         status = result
                         error = null
                     }
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Exception) {
                     withContext(Dispatchers.Main) { error = "Gagal memuat status: ${e.message}" }
                 }
@@ -2456,16 +2521,15 @@ fun LogsTabContent(prefs: Prefs) {
 
 // ==================== Settings tab ====================
 
-private enum class EndpointProbeStatus {
-    CHECKING,
-    ONLINE,
-    OFFLINE
-}
+private data class ProbeRequest(val tick: Int, val forceReconnect: Boolean)
 
 @Composable
-fun SettingsTabContent(prefs: Prefs, onLogout: () -> Unit) {
+fun SettingsTabContent(
+    prefs: Prefs,
+    onLogout: () -> Unit,
+    onConnectionChanged: () -> Unit = {}
+) {
     val context = androidx.compose.ui.platform.LocalContext.current
-    val scope = rememberCoroutineScope()
 
     var cloudflareUrl by remember { mutableStateOf(prefs.cloudflareUrl) }
     var localIpUrl by remember { mutableStateOf(prefs.localIpUrl) }
@@ -2479,13 +2543,13 @@ fun SettingsTabContent(prefs: Prefs, onLogout: () -> Unit) {
     var saveMessage by remember { mutableStateOf<String?>(null) }
     var saveError by remember { mutableStateOf<String?>(null) }
     var confirmLogout by remember { mutableStateOf(false) }
-    var refreshTick by remember { mutableIntStateOf(0) }
+    var probeRequest by remember { mutableStateOf(ProbeRequest(tick = 0, forceReconnect = false)) }
 
     val endpointStatuses = remember {
         mutableStateMapOf(
-            EndpointType.CLOUDFLARE to EndpointProbeStatus.CHECKING,
             EndpointType.LOCAL to EndpointProbeStatus.CHECKING,
-            EndpointType.TAILSCALE to EndpointProbeStatus.CHECKING
+            EndpointType.TAILSCALE to EndpointProbeStatus.CHECKING,
+            EndpointType.CLOUDFLARE to EndpointProbeStatus.CHECKING
         )
     }
 
@@ -2504,7 +2568,7 @@ fun SettingsTabContent(prefs: Prefs, onLogout: () -> Unit) {
     }
 
     fun validateAllNonBlankUrls(): String? {
-        for (type in EndpointType.entries) {
+        for (type in EndpointType.AUTO_PRIORITY) {
             val raw = urlFor(type)
             if (raw.isNotBlank() && !isValidHttpUrl(raw)) {
                 return "URL ${type.label} tidak valid. Gunakan format http://... atau https://..."
@@ -2514,63 +2578,20 @@ fun SettingsTabContent(prefs: Prefs, onLogout: () -> Unit) {
     }
 
     fun persistConfiguredUrls() {
-        prefs.cloudflareUrl = cloudflareUrl
-        prefs.localIpUrl = localIpUrl
-        prefs.tailscaleIpUrl = tailscaleIpUrl
+        prefs.saveEndpointUrls(
+            cloudflare = cloudflareUrl,
+            localIp = localIpUrl,
+            tailscaleIp = tailscaleIpUrl
+        )
     }
 
-    fun selectEndpoint(target: EndpointType) {
-        if (saving || switching || target == activeEndpoint) return
-        val targetUrl = urlFor(target)
-        if (targetUrl.isBlank()) {
-            saveError = "Isi ${target.label} terlebih dahulu sebelum mengaktifkan."
-            saveMessage = null
-            return
-        }
-        if (!isValidHttpUrl(targetUrl)) {
-            saveError = "URL ${target.label} tidak valid. Gunakan http:// atau https://."
-            saveMessage = null
-            return
-        }
-        if (username.isBlank() || password.isBlank()) {
-            saveError = "Username dan password wajib diisi."
-            saveMessage = null
-            return
-        }
-        val validationErr = validateAllNonBlankUrls()
-        if (validationErr != null) {
-            saveError = validationErr
-            saveMessage = null
-            return
-        }
-
-        saveError = null
-        saveMessage = null
-        switching = true
-        persistConfiguredUrls()
-
-        scope.launch {
-            try {
-                LuciClient(prefs).switchEndpoint(target, targetUrl, username, password)
-                activeEndpoint = target
-                endpointStatuses[target] = EndpointProbeStatus.ONLINE
-                saveMessage = "Endpoint aktif diubah ke ${target.label} dan berhasil terhubung."
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                endpointStatuses[target] = EndpointProbeStatus.OFFLINE
-                saveError = "Gagal beralih ke ${target.label}: ${e.message}. Tetap memakai ${activeEndpoint.label}."
-            } finally {
-                switching = false
-            }
-        }
-    }
-
-    LaunchedEffect(refreshTick) {
-        val snapshot = EndpointType.entries.associateWith { urlFor(it) }
+    LaunchedEffect(probeRequest) {
+        val snapshot = EndpointType.AUTO_PRIORITY.associateWith { urlFor(it) }
         val credsUser = username
         val credsPass = password
-        EndpointType.entries.forEach { type ->
+        val forceReconnect = probeRequest.forceReconnect
+
+        EndpointType.AUTO_PRIORITY.forEach { type ->
             val raw = snapshot[type].orEmpty()
             endpointStatuses[type] = if (isValidHttpUrl(raw)) {
                 EndpointProbeStatus.CHECKING
@@ -2578,27 +2599,90 @@ fun SettingsTabContent(prefs: Prefs, onLogout: () -> Unit) {
                 EndpointProbeStatus.OFFLINE
             }
         }
+
         val client = LuciClient(prefs)
-        supervisorScope {
-            EndpointType.entries.map { type ->
-                val raw = snapshot[type].orEmpty()
-                async {
-                    if (!isValidHttpUrl(raw)) {
-                        endpointStatuses[type] = EndpointProbeStatus.OFFLINE
-                    } else {
-                        val reachable = client.testConnectivity(raw, credsUser, credsPass)
-                        endpointStatuses[type] = if (reachable) {
-                            EndpointProbeStatus.ONLINE
+        try {
+            supervisorScope {
+                EndpointType.AUTO_PRIORITY.map { type ->
+                    val raw = snapshot[type].orEmpty()
+                    async {
+                        if (!isValidHttpUrl(raw)) {
+                            endpointStatuses[type] = EndpointProbeStatus.OFFLINE
                         } else {
-                            EndpointProbeStatus.OFFLINE
+                            val reachable = client.testConnectivity(raw, credsUser, credsPass)
+                            endpointStatuses[type] = if (reachable) {
+                                EndpointProbeStatus.ONLINE
+                            } else {
+                                EndpointProbeStatus.OFFLINE
+                            }
+                        }
+                    }
+                }.awaitAll()
+            }
+
+            endpointSwitchMutex.withLock {
+                activeEndpoint = prefs.activeEndpoint
+
+                var switched = false
+                var lastSwitchError: String? = null
+
+                while (true) {
+                    val best = EndpointSelector.selectBestEndpoint(endpointStatuses, snapshot) ?: break
+                    val targetUrl = snapshot[best].orEmpty()
+                    val needSwitch = EndpointSelector.shouldSwitch(
+                        best = best,
+                        currentActive = activeEndpoint,
+                        bestUrl = targetUrl,
+                        persistedBaseUrl = prefs.baseUrl,
+                        hasCookie = prefs.cookie.isNotBlank(),
+                        forceReconnect = forceReconnect
+                    )
+                    if (!needSwitch) break
+                    if (credsUser.isBlank() || credsPass.isBlank()) break
+
+                    switching = true
+                    try {
+                        client.switchEndpoint(best, targetUrl, credsUser, credsPass)
+                        activeEndpoint = best
+                        endpointStatuses[best] = EndpointProbeStatus.ONLINE
+                        onConnectionChanged()
+                        saveError = null
+                        saveMessage = if (forceReconnect) {
+                            "Tersimpan dan terhubung otomatis ke ${best.label}."
+                        } else {
+                            "Otomatis beralih ke ${best.label} (online)."
+                        }
+                        switched = true
+                        break
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        endpointStatuses[best] = EndpointProbeStatus.OFFLINE
+                        lastSwitchError = "Gagal beralih ke ${best.label}: ${e.message}"
+                    }
+                }
+
+                if (!switched) {
+                    if (lastSwitchError != null) {
+                        saveMessage = null
+                        saveError = "$lastSwitchError. Tetap memakai ${activeEndpoint.label}."
+                    } else if (forceReconnect) {
+                        val best = EndpointSelector.selectBestEndpoint(endpointStatuses, snapshot)
+                        if (best == null) {
+                            saveMessage = null
+                            saveError = "URL disimpan, tetapi tidak ada endpoint yang online. Tetap memakai ${activeEndpoint.label}."
                         }
                     }
                 }
-            }.awaitAll()
+            }
+        } finally {
+            switching = false
+            saving = false
         }
     }
 
     val isRefreshing = endpointStatuses.values.any { it == EndpointProbeStatus.CHECKING }
+    val hasAnyUrl = EndpointType.AUTO_PRIORITY.any { urlFor(it).isNotBlank() }
 
     Column(
         modifier = Modifier
@@ -2618,13 +2702,18 @@ fun SettingsTabContent(prefs: Prefs, onLogout: () -> Unit) {
                     fontWeight = FontWeight.Bold
                 )
                 Text(
-                    "Pilih endpoint aktif dan pantau status koneksi",
+                    "Pemilihan endpoint otomatis (prioritas: IP Lokal > Tailscale > Cloudflare)",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
+            Spacer(Modifier.width(8.dp))
             OutlinedButton(
-                onClick = { refreshTick++ },
+                onClick = {
+                    saveError = null
+                    saveMessage = null
+                    probeRequest = ProbeRequest(tick = probeRequest.tick + 1, forceReconnect = false)
+                },
                 enabled = !isRefreshing && !saving && !switching,
                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
             ) {
@@ -2640,7 +2729,7 @@ fun SettingsTabContent(prefs: Prefs, onLogout: () -> Unit) {
 
         Spacer(Modifier.height(14.dp))
 
-        EndpointType.entries.forEach { type ->
+        EndpointType.AUTO_PRIORITY.forEachIndexed { index, type ->
             val rawUrl = urlFor(type)
             val isSelected = activeEndpoint == type
             val probeStatus = endpointStatuses[type] ?: EndpointProbeStatus.OFFLINE
@@ -2660,46 +2749,38 @@ fun SettingsTabContent(prefs: Prefs, onLogout: () -> Unit) {
             ) {
                 Column(modifier = Modifier.padding(14.dp)) {
                     Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable(enabled = !saving && !switching) { selectEndpoint(type) },
+                        modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            RadioButton(
-                                selected = isSelected,
-                                onClick = { selectEndpoint(type) },
-                                enabled = !saving && !switching
-                            )
-                            Spacer(Modifier.width(4.dp))
-                            Column {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Text(
-                                        type.label,
-                                        style = MaterialTheme.typography.titleSmall,
-                                        fontWeight = FontWeight.SemiBold
-                                    )
-                                    if (isSelected) {
-                                        Spacer(Modifier.width(8.dp))
-                                        Surface(
-                                            color = MaterialTheme.colorScheme.primary.copy(alpha = 0.16f),
-                                            contentColor = MaterialTheme.colorScheme.primary,
-                                            shape = MaterialTheme.shapes.small
-                                        ) {
-                                            Text(
-                                                "Aktif",
-                                                style = MaterialTheme.typography.labelSmall,
-                                                fontWeight = FontWeight.SemiBold,
-                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                                            )
-                                        }
+                        Column(modifier = Modifier.weight(1f)) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(
+                                    type.label,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                if (isSelected) {
+                                    Spacer(Modifier.width(8.dp))
+                                    Surface(
+                                        color = MaterialTheme.colorScheme.primary.copy(alpha = 0.16f),
+                                        contentColor = MaterialTheme.colorScheme.primary,
+                                        shape = MaterialTheme.shapes.small
+                                    ) {
+                                        Text(
+                                            "Aktif",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.SemiBold,
+                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                        )
                                     }
                                 }
                             }
+                            Text(
+                                "Prioritas ${index + 1} (otomatis)",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
                         }
 
                         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -2807,7 +2888,6 @@ fun SettingsTabContent(prefs: Prefs, onLogout: () -> Unit) {
         }
 
         Spacer(Modifier.height(20.dp))
-        val activeUrlValue = urlFor(activeEndpoint)
         Button(
             onClick = {
                 val validationErr = validateAllNonBlankUrls()
@@ -2816,8 +2896,8 @@ fun SettingsTabContent(prefs: Prefs, onLogout: () -> Unit) {
                     saveMessage = null
                     return@Button
                 }
-                if (activeUrlValue.isBlank()) {
-                    saveError = "URL untuk endpoint aktif (${activeEndpoint.label}) wajib diisi."
+                if (!hasAnyUrl) {
+                    saveError = "Minimal satu URL endpoint wajib diisi."
                     saveMessage = null
                     return@Button
                 }
@@ -2826,24 +2906,9 @@ fun SettingsTabContent(prefs: Prefs, onLogout: () -> Unit) {
                 saveMessage = null
                 saving = true
                 persistConfiguredUrls()
-
-                scope.launch {
-                    try {
-                        LuciClient(prefs).switchEndpoint(activeEndpoint, activeUrlValue, username, password)
-                        endpointStatuses[activeEndpoint] = EndpointProbeStatus.ONLINE
-                        saveMessage = "Berhasil terhubung via ${activeEndpoint.label}."
-                        refreshTick++
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        endpointStatuses[activeEndpoint] = EndpointProbeStatus.OFFLINE
-                        saveError = "Gagal terhubung: ${e.message}"
-                    } finally {
-                        saving = false
-                    }
-                }
+                probeRequest = ProbeRequest(tick = probeRequest.tick + 1, forceReconnect = true)
             },
-            enabled = !saving && !switching && activeUrlValue.isNotBlank() && username.isNotBlank() && password.isNotBlank(),
+            enabled = !saving && !switching && hasAnyUrl && username.isNotBlank() && password.isNotBlank(),
             modifier = Modifier.fillMaxWidth()
         ) {
             if (saving || switching) {
