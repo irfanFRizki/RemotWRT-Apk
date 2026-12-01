@@ -111,7 +111,7 @@ class MainActivity : ComponentActivity() {
 
 private enum class Screen { SETUP, MAIN }
 
-private enum class BottomTab { HOME, DEVICES, MEMORY, ADGUARD, LOGS, SETTINGS }
+private enum class BottomTab { HOME, DEVICES, MEMORY, ADGUARD, LOGS, INTERFACE, SETTINGS }
 
 private val endpointSwitchMutex = Mutex()
 
@@ -183,6 +183,7 @@ private fun MainScaffold(prefs: Prefs, onLogout: () -> Unit) {
                 BottomTab.MEMORY -> MemoryTabContent(prefs)
                 BottomTab.ADGUARD -> AdguardTabContent(prefs)
                 BottomTab.LOGS -> JakwifiLogTabContent(prefs)
+                BottomTab.INTERFACE -> InterfaceTabContent(prefs)
                 BottomTab.SETTINGS -> SettingsTabContent(
                     prefs = prefs,
                     onLogout = onLogout,
@@ -201,6 +202,7 @@ private fun AppHeader(tab: BottomTab, activeBaseUrl: String) {
         BottomTab.MEMORY -> "Memori" to "Informasi Disk"
         BottomTab.ADGUARD -> "AdGuard Home" to "Filtering DNS"
         BottomTab.LOGS -> "JakWifi Auto-Login" to "jakwifi-autologin.sh"
+        BottomTab.INTERFACE -> "Interface" to "WAN & JakWifi"
         BottomTab.SETTINGS -> "Preferensi" to "Konfigurasi Aplikasi"
     }
     val domain = remember(activeBaseUrl) {
@@ -280,6 +282,12 @@ private fun AppBottomNav(current: BottomTab, onSelect: (BottomTab) -> Unit) {
             onClick = { onSelect(BottomTab.LOGS) },
             icon = { Icon(Icons.Filled.Description, contentDescription = null) },
             label = { Text("Logs") }
+        )
+        NavigationBarItem(
+            selected = current == BottomTab.INTERFACE,
+            onClick = { onSelect(BottomTab.INTERFACE) },
+            icon = { Icon(Icons.Filled.Router, contentDescription = null) },
+            label = { Text("Interface") }
         )
         NavigationBarItem(
             selected = current == BottomTab.SETTINGS,
@@ -2624,6 +2632,144 @@ fun JakwifiLogTabContent(prefs: Prefs) {
                 TextButton(onClick = { showRebootConfirm = false }) { Text("Batal") }
             }
         )
+    }
+}
+
+// ==================== Interface tab: WAN + JakWifi status only ====================
+
+@Composable
+fun InterfaceTabContent(prefs: Prefs) {
+    var wanStatus by remember { mutableStateOf<Boolean?>(null) }
+    var wanIp by remember { mutableStateOf<String?>(null) }
+    var wanRx by remember { mutableStateOf<Double?>(null) }
+    var wanTx by remember { mutableStateOf<Double?>(null) }
+    var jakwifiEnabled by remember { mutableStateOf<Boolean?>(null) }
+    var jakwifiRunning by remember { mutableStateOf<Boolean?>(null) }
+    var error by remember { mutableStateOf<String?>(null) }
+    var loading by remember { mutableStateOf(false) }
+    var refreshTick by remember { mutableStateOf(0) }
+
+    suspend fun reload() {
+        loading = true
+        try {
+            val st = withContext(Dispatchers.IO) { LuciClient(prefs).fetchStatus() }
+            withContext(Dispatchers.Main) {
+                wanStatus = st.wanUp
+                wanIp = st.myIp
+                wanRx = st.netRxRateBps.toDouble()
+                wanTx = st.netTxRateBps.toDouble()
+                error = null
+            }
+
+            val jlog = withContext(Dispatchers.IO) { LuciClient(prefs).fetchJakwifiLog() }
+            withContext(Dispatchers.Main) {
+                jakwifiEnabled = jlog.enabled
+                jakwifiRunning = jlog.running
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            withContext(Dispatchers.Main) { error = "Gagal memuat status interface: ${e.message}" }
+        } finally {
+            loading = false
+        }
+    }
+
+    LaunchedEffect(refreshTick) { reload() }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(16.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text("Interface", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+            IconButton(onClick = { refreshTick++ }, enabled = !loading) {
+                Icon(Icons.Filled.Refresh, contentDescription = "Refresh")
+            }
+        }
+
+        Spacer(Modifier.height(12.dp))
+
+        error?.let { message ->
+            ElevatedCard(
+                modifier = Modifier.fillMaxWidth(),
+                colors = CardDefaults.elevatedCardColors(containerColor = com.remotwrt.bot.ui.theme.RemotRed.copy(alpha = 0.12f))
+            ) {
+                Text(message, modifier = Modifier.padding(14.dp), color = com.remotwrt.bot.ui.theme.RemotRed)
+            }
+            Spacer(Modifier.height(12.dp))
+        }
+
+        // ---- WAN card ----
+        InfoCard("WAN", Icons.Filled.Public) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column {
+                    StatusPill(
+                        text = if (wanStatus == true) "Terhubung" else "Terputus",
+                        color = if (wanStatus == true) com.remotwrt.bot.ui.theme.RemotGreen else com.remotwrt.bot.ui.theme.RemotRed,
+                        pulsing = wanStatus == true
+                    )
+                    Text(
+                        wanIp ?: "-",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Column(horizontalAlignment = Alignment.End) {
+                    Text(formatRate(wanRx ?: 0.0), style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                    Text("Down", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Spacer(Modifier.height(4.dp))
+                    Text(formatRate(wanTx ?: 0.0), style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                    Text("Up", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+        }
+
+        Spacer(Modifier.height(12.dp))
+
+        // ---- JakWifi card ----
+        InfoCard("JakWifi", Icons.Filled.Wifi) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column {
+                    StatusPill(
+                        text = when (jakwifiEnabled) {
+                            true -> "Aktif"
+                            false -> "Nonaktif"
+                            null -> "Memuat..."
+                        },
+                        color = when (jakwifiEnabled) {
+                            true -> com.remotwrt.bot.ui.theme.RemotGreen
+                            false -> com.remotwrt.bot.ui.theme.RemotRed
+                            null -> MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                        pulsing = jakwifiEnabled == true
+                    )
+                    Text(
+                        if (jakwifiRunning == true) "Berjalan" else "Idle",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (jakwifiRunning == true) com.remotwrt.bot.ui.theme.RemotAmber else MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Column(horizontalAlignment = Alignment.End) {
+                    // status only, toggle lives in Logs tab
+                }
+            }
+        }
     }
 }
 
