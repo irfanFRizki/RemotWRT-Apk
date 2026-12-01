@@ -3,6 +3,30 @@ package com.remotwrt.bot.data
 import android.content.Context
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+
+enum class EndpointType(val label: String, val hint: String) {
+    CLOUDFLARE("Cloudflare URL", "https://router.my.id"),
+    LOCAL("IP Lokal Router", "http://192.168.1.1"),
+    TAILSCALE("IP Tailscale", "http://100.x.x.x");
+
+    companion object {
+        fun fromName(raw: String?): EndpointType =
+            entries.firstOrNull { it.name == raw } ?: CLOUDFLARE
+    }
+}
+
+fun normalizeEndpointUrl(raw: String): String = raw.trim().trimEnd('/')
+
+fun isValidHttpUrl(raw: String): Boolean {
+    val normalized = normalizeEndpointUrl(raw)
+    if (normalized.isEmpty() || normalized.any { it.isWhitespace() }) return false
+    val parsed = normalized.toHttpUrlOrNull() ?: return false
+    return (parsed.scheme == "http" || parsed.scheme == "https") &&
+        parsed.host.isNotBlank() &&
+        parsed.username.isEmpty() &&
+        parsed.password.isEmpty()
+}
 
 /**
  * All app settings (server URL, LuCI credentials, session cookie, and the
@@ -26,7 +50,41 @@ class Prefs(context: Context) {
 
     var baseUrl: String
         get() = prefs.getString("base_url", "") ?: ""
-        set(value) = prefs.edit().putString("base_url", value.trimEnd('/')).apply()
+        set(value) = prefs.edit().putString("base_url", normalizeEndpointUrl(value)).apply()
+
+    var cloudflareUrl: String
+        get() {
+            val saved = prefs.getString("cloudflare_url", "") ?: ""
+            if (saved.isNotBlank()) return saved
+            return if (activeEndpoint == EndpointType.CLOUDFLARE) baseUrl else ""
+        }
+        set(value) = prefs.edit().putString("cloudflare_url", normalizeEndpointUrl(value)).apply()
+
+    var localIpUrl: String
+        get() = prefs.getString("local_ip_url", "") ?: ""
+        set(value) = prefs.edit().putString("local_ip_url", normalizeEndpointUrl(value)).apply()
+
+    var tailscaleIpUrl: String
+        get() = prefs.getString("tailscale_ip_url", "") ?: ""
+        set(value) = prefs.edit().putString("tailscale_ip_url", normalizeEndpointUrl(value)).apply()
+
+    var activeEndpoint: EndpointType
+        get() = EndpointType.fromName(prefs.getString("active_endpoint", null))
+        set(value) = prefs.edit().putString("active_endpoint", value.name).apply()
+
+    fun endpointUrl(type: EndpointType): String = when (type) {
+        EndpointType.CLOUDFLARE -> cloudflareUrl
+        EndpointType.LOCAL -> localIpUrl
+        EndpointType.TAILSCALE -> tailscaleIpUrl
+    }
+
+    fun setEndpointUrl(type: EndpointType, url: String) {
+        when (type) {
+            EndpointType.CLOUDFLARE -> cloudflareUrl = url
+            EndpointType.LOCAL -> localIpUrl = url
+            EndpointType.TAILSCALE -> tailscaleIpUrl = url
+        }
+    }
 
     var terminalUrl: String
         get() = prefs.getString("terminal_url", "") ?: ""

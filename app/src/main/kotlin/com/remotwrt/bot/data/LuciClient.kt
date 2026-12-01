@@ -1,5 +1,8 @@
 package com.remotwrt.bot.data
 
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import okhttp3.FormBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -38,6 +41,134 @@ class LuciClient(private val prefs: Prefs) {
         .followSslRedirects(false)
         .build()
 
+    private val probeHttp = http.newBuilder()
+        .connectTimeout(4, TimeUnit.SECONDS)
+        .readTimeout(4, TimeUnit.SECONDS)
+        .writeTimeout(4, TimeUnit.SECONDS)
+        .callTimeout(5, TimeUnit.SECONDS)
+        .build()
+
+    private val probeLoginHttp = probeHttp.newBuilder()
+        .followRedirects(false)
+        .followSslRedirects(false)
+        .build()
+
+    /**
+     * Tests reachability of [baseUrl] via the LuCI status JSON endpoint using a
+     * short timeout. Reuses the active cookie when probing the active URL, or
+     * authenticates ephemerally without mutating [Prefs.cookie] if unauthenticated
+     * requests return an HTML login page.
+     */
+    suspend fun testConnectivity(
+        baseUrl: String,
+        username: String = prefs.username,
+        password: String = prefs.password
+    ): Boolean = withContext(Dispatchers.IO) {
+        val normalized = normalizeEndpointUrl(baseUrl)
+        if (!isValidHttpUrl(normalized)) return@withContext false
+
+        val statusEndpoint = "$normalized/cgi-bin/luci/admin/services/remotbot/status"
+        try {
+            val reqBuilder = Request.Builder().url(statusEndpoint)
+            if (normalized == normalizeEndpointUrl(prefs.baseUrl) && prefs.cookie.isNotBlank()) {
+                reqBuilder.header("Cookie", prefs.cookie)
+            }
+            val directOk = probeHttp.newCall(reqBuilder.build()).execute().use { response ->
+                val text = response.body?.string()?.trim() ?: ""
+                response.isSuccessful && isJsonPayload(text)
+            }
+            if (directOk) return@withContext true
+
+            // Server responded (e.g. HTML login page or 401/403). Verify with an
+            // ephemeral login against this URL without touching prefs.cookie.
+            if (username.isBlank() || password.isBlank()) return@withContext false
+            authenticate(normalized, username, password, probeLoginHttp, probeHttp)
+            true
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /**
+     * Authenticates against [rawUrl] with the supplied credentials and only
+     * switches [Prefs.activeEndpoint], [Prefs.baseUrl], and [Prefs.cookie] if
+     * login + status verification succeed.
+     */
+    suspend fun switchEndpoint(
+        endpoint: EndpointType,
+        rawUrl: String,
+        username: String = prefs.username,
+        password: String = prefs.password
+    ) = withContext(Dispatchers.IO) {
+        val normalized = normalizeEndpointUrl(rawUrl)
+        if (!isValidHttpUrl(normalized)) {
+            throw LuciAuthException("URL ${endpoint.label} tidak valid. Gunakan http:// atau https://.")
+        }
+        if (username.isBlank() || password.isBlank()) {
+            throw LuciAuthException("Username dan password wajib diisi.")
+        }
+        val newCookie = authenticate(normalized, username, password, loginHttp, http)
+        prefs.setEndpointUrl(endpoint, normalized)
+        prefs.activeEndpoint = endpoint
+        prefs.baseUrl = normalized
+        prefs.username = username
+        prefs.password = password
+        prefs.cookie = newCookie
+    }
+
+    private fun isJsonPayload(trimmed: String): Boolean {
+        if (!trimmed.startsWith("{")) return false
+        return try {
+            JSONObject(trimmed)
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun authenticate(
+        normalizedBaseUrl: String,
+        username: String,
+        password: String,
+        loginClient: OkHttpClient,
+        apiClient: OkHttpClient
+    ): String {
+        val body = FormBody.Builder()
+            .add("luci_username", username)
+            .add("luci_password", password)
+            .build()
+
+        val request = Request.Builder()
+            .url("$normalizedBaseUrl/cgi-bin/luci/")
+            .post(body)
+            .build()
+
+        val cookieHeader = loginClient.newCall(request).execute().use { response ->
+            val cookies = response.headers("Set-Cookie")
+            if (cookies.isEmpty()) {
+                throw LuciAuthException("Server tidak mengirim cookie sesi. Cek URL/login LuCI.")
+            }
+            // Keep only the "name=value" part of each Set-Cookie header.
+            cookies.joinToString("; ") { it.substringBefore(';') }
+        }
+
+        // Verify the cookie actually works before persisting it.
+        val checkRequest = Request.Builder()
+            .url("$normalizedBaseUrl/cgi-bin/luci/admin/services/remotbot/status")
+            .header("Cookie", cookieHeader)
+            .build()
+        val verified = apiClient.newCall(checkRequest).execute().use { response ->
+            val text = response.body?.string()?.trim() ?: ""
+            response.isSuccessful && isJsonPayload(text)
+        }
+        if (!verified) {
+            throw LuciAuthException("Login gagal. Periksa username/password.")
+        }
+        return cookieHeader
+    }
+
     private fun statusUrl() = "${prefs.baseUrl}/cgi-bin/luci/admin/services/remotbot/status"
     private fun devicesUrl() = "${prefs.baseUrl}/cgi-bin/luci/admin/services/remotbot/devices"
     private fun deviceActionUrl() = "${prefs.baseUrl}/cgi-bin/luci/admin/services/remotbot/device_action"
@@ -58,35 +189,14 @@ class LuciClient(private val prefs: Prefs) {
     private fun adguardRulesUrl() = "${prefs.baseUrl}/cgi-bin/luci/admin/services/remotbot/adguard_rules"
     private fun adguardRulesSaveUrl() = "${prefs.baseUrl}/cgi-bin/luci/admin/services/remotbot/adguard_rules_save"
     private fun runCommandUrl() = "${prefs.baseUrl}/cgi-bin/luci/admin/services/remotbot/run_command"
-    private fun loginUrl() = "${prefs.baseUrl}/cgi-bin/luci/"
 
     /** Attempts to log in with the stored credentials and stores the resulting cookie. */
     fun login() {
-        val body = FormBody.Builder()
-            .add("luci_username", prefs.username)
-            .add("luci_password", prefs.password)
-            .build()
-
-        val request = Request.Builder()
-            .url(loginUrl())
-            .post(body)
-            .build()
-
-        loginHttp.newCall(request).execute().use { response ->
-            val cookies = response.headers("Set-Cookie")
-            if (cookies.isEmpty()) {
-                throw LuciAuthException("Server tidak mengirim cookie sesi. Cek URL/login LuCI.")
-            }
-            // Keep only the "name=value" part of each Set-Cookie header.
-            val cookieHeader = cookies.joinToString("; ") { it.substringBefore(';') }
-            prefs.cookie = cookieHeader
+        val normalized = normalizeEndpointUrl(prefs.baseUrl)
+        if (!isValidHttpUrl(normalized)) {
+            throw LuciAuthException("URL server tidak valid. Gunakan http:// atau https://.")
         }
-
-        // Verify the cookie actually works before declaring success.
-        val check = getRaw(statusUrl())
-        if (check == null) {
-            throw LuciAuthException("Login gagal. Periksa username/password.")
-        }
+        prefs.cookie = authenticate(normalized, prefs.username, prefs.password, loginHttp, http)
     }
 
     /** Raw GET with the stored cookie. Returns null if we got redirected to an HTML login page. */
