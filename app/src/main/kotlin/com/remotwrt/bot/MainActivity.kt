@@ -112,7 +112,7 @@ class MainActivity : ComponentActivity() {
 
 private enum class Screen { SETUP, MAIN }
 
-private enum class BottomTab { HOME, DEVICES, MEMORY, ADGUARD, LOGS, INTERFACE, SETTINGS }
+private enum class BottomTab { HOME, DEVICES, MEMORY, ADGUARD, LOGS, SETTINGS }
 
 private val endpointSwitchMutex = Mutex()
 
@@ -184,7 +184,6 @@ private fun MainScaffold(prefs: Prefs, onLogout: () -> Unit) {
                 BottomTab.MEMORY -> MemoryTabContent(prefs)
                 BottomTab.ADGUARD -> AdguardTabContent(prefs)
                 BottomTab.LOGS -> JakwifiLogTabContent(prefs)
-                BottomTab.INTERFACE -> InterfaceTabContent(prefs)
                 BottomTab.SETTINGS -> SettingsTabContent(
                     prefs = prefs,
                     onLogout = onLogout,
@@ -203,7 +202,6 @@ private fun AppHeader(tab: BottomTab, activeBaseUrl: String) {
         BottomTab.MEMORY -> "Memori" to "Informasi Disk"
         BottomTab.ADGUARD -> "AdGuard Home" to "Filtering DNS"
         BottomTab.LOGS -> "JakWifi Auto-Login" to "jakwifi-autologin.sh"
-        BottomTab.INTERFACE -> "Interface" to "WAN & JakWifi"
         BottomTab.SETTINGS -> "Preferensi" to "Konfigurasi Aplikasi"
     }
     val domain = remember(activeBaseUrl) {
@@ -283,12 +281,6 @@ private fun AppBottomNav(current: BottomTab, onSelect: (BottomTab) -> Unit) {
             onClick = { onSelect(BottomTab.LOGS) },
             icon = { Icon(Icons.Filled.Description, contentDescription = null) },
             label = { Text("Logs") }
-        )
-        NavigationBarItem(
-            selected = current == BottomTab.INTERFACE,
-            onClick = { onSelect(BottomTab.INTERFACE) },
-            icon = { Icon(Icons.Filled.Router, contentDescription = null) },
-            label = { Text("Interface") }
         )
         NavigationBarItem(
             selected = current == BottomTab.SETTINGS,
@@ -2385,12 +2377,19 @@ fun JakwifiLogTabContent(prefs: Prefs) {
     var logText by remember { mutableStateOf<String?>(null) }
     var isEnabled by remember { mutableStateOf<Boolean?>(null) }
     var isRunning by remember { mutableStateOf(false) }
+    var wanStatus by remember { mutableStateOf<Boolean?>(null) }
+    var wanIp by remember { mutableStateOf<String?>(null) }
+    var wanRx by remember { mutableStateOf<Double?>(null) }
+    var wanTx by remember { mutableStateOf<Double?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
     var actionMessage by remember { mutableStateOf<String?>(null) }
     var loading by remember { mutableStateOf(false) }
     var toggling by remember { mutableStateOf(false) }
+    var restarting by remember { mutableStateOf(false) }
     var refreshTick by remember { mutableStateOf(0) }
     var showRebootConfirm by remember { mutableStateOf(false) }
+    var showWanRestartConfirm by remember { mutableStateOf(false) }
+    var showWanStopConfirm by remember { mutableStateOf(false) }
     var rebooting by remember { mutableStateOf(false) }
     var rebootResult by remember { mutableStateOf<String?>(null) }
     val scope = androidx.compose.runtime.rememberCoroutineScope()
@@ -2404,6 +2403,12 @@ fun JakwifiLogTabContent(prefs: Prefs) {
             logText = result.log
             isEnabled = result.enabled
             isRunning = result.running
+
+            val st = withContext(Dispatchers.IO) { LuciClient(prefs).fetchStatus() }
+            wanStatus = st.wanUp
+            wanIp = st.myIp
+            wanRx = st.netRxRateBps.toDouble()
+            wanTx = st.netTxRateBps.toDouble()
             error = null
         } catch (e: CancellationException) {
             throw e
@@ -2429,6 +2434,69 @@ fun JakwifiLogTabContent(prefs: Prefs) {
                 Icon(Icons.Filled.Refresh, contentDescription = "Refresh")
             }
         }
+
+        // ---- WAN status + control ----
+        ElevatedCard(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp)
+        ) {
+            Column(modifier = Modifier.padding(12.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column {
+                        StatusPill(
+                            text = if (wanStatus == true) "WAN Terhubung" else "WAN Terputus",
+                            color = if (wanStatus == true) com.remotwrt.bot.ui.theme.RemotGreen else com.remotwrt.bot.ui.theme.RemotRed,
+                            pulsing = wanStatus == true
+                        )
+                        Text(
+                            wanIp ?: "-",
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Column(horizontalAlignment = Alignment.End) {
+                        Text(formatRate(wanRx ?: 0.0), style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                        Text("Down", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Spacer(Modifier.height(4.dp))
+                        Text(formatRate(wanTx ?: 0.0), style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                        Text("Up", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+                Spacer(Modifier.height(10.dp))
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    OutlinedButton(
+                        onClick = { showWanRestartConfirm = true },
+                        enabled = !loading,
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = com.remotwrt.bot.ui.theme.RemotBlue),
+                        border = BorderStroke(1.dp, com.remotwrt.bot.ui.theme.RemotBlue),
+                        shape = RoundedCornerShape(8.dp)
+                    ) {
+                        Icon(Icons.Filled.RestartAlt, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Restart WAN")
+                    }
+                    OutlinedButton(
+                        onClick = { showWanStopConfirm = true },
+                        enabled = !loading,
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = com.remotwrt.bot.ui.theme.RemotRed),
+                        border = BorderStroke(1.dp, com.remotwrt.bot.ui.theme.RemotRed),
+                        shape = RoundedCornerShape(8.dp)
+                    ) {
+                        Icon(Icons.Filled.StopCircle, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Hentikan")
+                    }
+                }
+            }
+        }
+
+        Spacer(Modifier.height(8.dp))
 
         ElevatedCard(
             modifier = Modifier
@@ -2472,49 +2540,92 @@ fun JakwifiLogTabContent(prefs: Prefs) {
                     }
 
                     val currentlyEnabled = isEnabled == true
-                    Button(
-                        onClick = {
-                            val targetAction = if (currentlyEnabled) "disable" else "enable"
-                            toggling = true
-                            error = null
-                            actionMessage = null
-                            scope.launch {
-                                try {
-                                    val res = withContext(Dispatchers.IO) {
-                                        LuciClient(prefs).setJakwifiAutologin(targetAction)
-                                    }
-                                    isEnabled = res.enabled
-                                    isRunning = res.running
-                                    if (res.message.isNotBlank()) {
-                                        actionMessage = res.message
-                                    }
-                                    refreshTick++
-                                } catch (e: CancellationException) {
-                                    throw e
-                                } catch (e: Exception) {
-                                    error = "Gagal mengubah status: ${e.message}"
-                                } finally {
-                                    toggling = false
-                                }
-                            }
-                        },
-                        enabled = isEnabled != null && !toggling,
-                        colors = if (currentlyEnabled) {
-                            ButtonDefaults.buttonColors(containerColor = com.remotwrt.bot.ui.theme.RemotRed)
-                        } else {
-                            ButtonDefaults.buttonColors(containerColor = com.remotwrt.bot.ui.theme.RemotGreen)
-                        },
-                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        if (toggling) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(16.dp),
-                                strokeWidth = 2.dp,
-                                color = Color.White
-                            )
-                            Spacer(Modifier.width(6.dp))
+                        OutlinedButton(
+                            onClick = {
+                                restarting = true
+                                error = null
+                                actionMessage = null
+                                scope.launch {
+                                    try {
+                                        val res = withContext(Dispatchers.IO) {
+                                            LuciClient(prefs).restartJakwifi()
+                                        }
+                                        isEnabled = res.enabled
+                                        isRunning = res.running
+                                        if (res.message.isNotBlank()) actionMessage = res.message
+                                        refreshTick++
+                                    } catch (e: CancellationException) {
+                                        throw e
+                                    } catch (e: Exception) {
+                                        error = "Gagal restart: ${e.message}"
+                                    } finally {
+                                        restarting = false
+                                    }
+                                }
+                            },
+                            enabled = !loading && !restarting && !toggling,
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = com.remotwrt.bot.ui.theme.RemotBlue),
+                            border = BorderStroke(1.dp, com.remotwrt.bot.ui.theme.RemotBlue),
+                            shape = RoundedCornerShape(8.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                        ) {
+                            if (restarting) {
+                                CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                                Spacer(Modifier.width(6.dp))
+                            } else {
+                                Icon(Icons.Filled.RestartAlt, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(4.dp))
+                            }
+                            Text("Restart")
                         }
-                        Text(if (currentlyEnabled) "Nonaktifkan" else "Aktifkan")
+                        Button(
+                            onClick = {
+                                val targetAction = if (currentlyEnabled) "disable" else "enable"
+                                toggling = true
+                                error = null
+                                actionMessage = null
+                                scope.launch {
+                                    try {
+                                        val res = withContext(Dispatchers.IO) {
+                                            LuciClient(prefs).setJakwifiAutologin(targetAction)
+                                        }
+                                        isEnabled = res.enabled
+                                        isRunning = res.running
+                                        if (res.message.isNotBlank()) {
+                                            actionMessage = res.message
+                                        }
+                                        refreshTick++
+                                    } catch (e: CancellationException) {
+                                        throw e
+                                    } catch (e: Exception) {
+                                        error = "Gagal mengubah status: ${e.message}"
+                                    } finally {
+                                        toggling = false
+                                    }
+                                }
+                            },
+                            enabled = isEnabled != null && !toggling && !restarting,
+                            colors = if (currentlyEnabled) {
+                                ButtonDefaults.buttonColors(containerColor = com.remotwrt.bot.ui.theme.RemotRed)
+                            } else {
+                                ButtonDefaults.buttonColors(containerColor = com.remotwrt.bot.ui.theme.RemotGreen)
+                            },
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
+                        ) {
+                            if (toggling) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp,
+                                    color = Color.White
+                                )
+                                Spacer(Modifier.width(6.dp))
+                            }
+                            Text(if (currentlyEnabled) "Nonaktifkan" else "Aktifkan")
+                        }
                     }
                 }
 
@@ -2634,203 +2745,6 @@ fun JakwifiLogTabContent(prefs: Prefs) {
             }
         )
     }
-}
-
-// ==================== Interface tab: WAN + JakWifi status only ====================
-
-@Composable
-fun InterfaceTabContent(prefs: Prefs) {
-    var wanStatus by remember { mutableStateOf<Boolean?>(null) }
-    var wanIp by remember { mutableStateOf<String?>(null) }
-    var wanRx by remember { mutableStateOf<Double?>(null) }
-    var wanTx by remember { mutableStateOf<Double?>(null) }
-    var jakwifiEnabled by remember { mutableStateOf<Boolean?>(null) }
-    var jakwifiRunning by remember { mutableStateOf<Boolean?>(null) }
-    var error by remember { mutableStateOf<String?>(null) }
-    var loading by remember { mutableStateOf(false) }
-    var refreshTick by remember { mutableStateOf(0) }
-    var showWanRestartConfirm by remember { mutableStateOf(false) }
-    var showWanStopConfirm by remember { mutableStateOf(false) }
-    var actionResult by remember { mutableStateOf<String?>(null) }
-    val scope = rememberCoroutineScope()
-
-    suspend fun reload() {
-        loading = true
-        try {
-            val st = withContext(Dispatchers.IO) { LuciClient(prefs).fetchStatus() }
-            withContext(Dispatchers.Main) {
-                wanStatus = st.wanUp
-                wanIp = st.myIp
-                wanRx = st.netRxRateBps.toDouble()
-                wanTx = st.netTxRateBps.toDouble()
-                error = null
-            }
-
-            val jlog = withContext(Dispatchers.IO) { LuciClient(prefs).fetchJakwifiLog() }
-            withContext(Dispatchers.Main) {
-                jakwifiEnabled = jlog.enabled
-                jakwifiRunning = jlog.running
-            }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            withContext(Dispatchers.Main) { error = "Gagal memuat status interface: ${e.message}" }
-        } finally {
-            loading = false
-        }
-    }
-
-    LaunchedEffect(refreshTick) { reload() }
-
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(16.dp)
-    ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Text("Interface", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-            IconButton(onClick = { refreshTick++ }, enabled = !loading) {
-                Icon(Icons.Filled.Refresh, contentDescription = "Refresh")
-            }
-        }
-
-        Spacer(Modifier.height(12.dp))
-
-        error?.let { message ->
-            ElevatedCard(
-                modifier = Modifier.fillMaxWidth(),
-                colors = CardDefaults.elevatedCardColors(containerColor = com.remotwrt.bot.ui.theme.RemotRed.copy(alpha = 0.12f))
-            ) {
-                Text(message, modifier = Modifier.padding(14.dp), color = com.remotwrt.bot.ui.theme.RemotRed)
-            }
-            Spacer(Modifier.height(12.dp))
-        }
-
-        // ---- WAN card ----
-        InfoCard("WAN", Icons.Filled.Public) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column {
-                    StatusPill(
-                        text = if (wanStatus == true) "Terhubung" else "Terputus",
-                        color = if (wanStatus == true) com.remotwrt.bot.ui.theme.RemotGreen else com.remotwrt.bot.ui.theme.RemotRed,
-                        pulsing = wanStatus == true
-                    )
-                    Text(
-                        wanIp ?: "-",
-                        style = MaterialTheme.typography.bodyMedium,
-                        fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-                Column(horizontalAlignment = Alignment.End) {
-                    Text(formatRate(wanRx ?: 0.0), style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
-                    Text("Down", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    Spacer(Modifier.height(4.dp))
-                    Text(formatRate(wanTx ?: 0.0), style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
-                    Text("Up", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
-            }
-            Spacer(Modifier.height(10.dp))
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                OutlinedButton(
-                    onClick = { showWanRestartConfirm = true },
-                    enabled = !loading,
-                    colors = ButtonDefaults.outlinedButtonColors(
-                        contentColor = com.remotwrt.bot.ui.theme.RemotBlue
-                    ),
-                    border = BorderStroke(1.dp, com.remotwrt.bot.ui.theme.RemotBlue),
-                    shape = RoundedCornerShape(8.dp)
-                ) {
-                    Icon(Icons.Filled.RestartAlt, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("Restart WAN")
-                }
-                OutlinedButton(
-                    onClick = { showWanStopConfirm = true },
-                    enabled = !loading,
-                    colors = ButtonDefaults.outlinedButtonColors(contentColor = com.remotwrt.bot.ui.theme.RemotRed),
-                    border = BorderStroke(1.dp, com.remotwrt.bot.ui.theme.RemotRed),
-                    shape = RoundedCornerShape(8.dp)
-                ) {
-                    Icon(Icons.Filled.StopCircle, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("Hentikan")
-                }
-            }
-        }
-
-        Spacer(Modifier.height(12.dp))
-
-        // ---- JakWifi card ----
-        InfoCard("JakWifi", Icons.Filled.Wifi) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column {
-                    StatusPill(
-                        text = when (jakwifiEnabled) {
-                            true -> "Aktif"
-                            false -> "Nonaktif"
-                            null -> "Memuat..."
-                        },
-                        color = when (jakwifiEnabled) {
-                            true -> com.remotwrt.bot.ui.theme.RemotGreen
-                            false -> com.remotwrt.bot.ui.theme.RemotRed
-                            null -> MaterialTheme.colorScheme.onSurfaceVariant
-                        },
-                        pulsing = jakwifiEnabled == true
-                    )
-                    Text(
-                        if (jakwifiRunning == true) "Berjalan" else "Idle",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = if (jakwifiRunning == true) com.remotwrt.bot.ui.theme.RemotAmber else MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-                Column(horizontalAlignment = Alignment.End) {
-                    OutlinedButton(
-                        onClick = {
-                            scope.launch {
-                                try {
-                                    val res = LuciClient(prefs).restartJakwifi()
-                                    jakwifiEnabled = res.enabled
-                                    jakwifiRunning = res.running
-                                    refreshTick++
-                                    actionResult = res.message
-                                } catch (_: Exception) {
-                                    actionResult = null
-                                }
-                            }
-                        },
-                        enabled = !loading,
-                        colors = ButtonDefaults.outlinedButtonColors(
-                            contentColor = com.remotwrt.bot.ui.theme.RemotBlue
-                        ),
-                        border = BorderStroke(1.dp, com.remotwrt.bot.ui.theme.RemotBlue),
-                        shape = RoundedCornerShape(8.dp)
-                    ) {
-                        Icon(Icons.Filled.RestartAlt, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("Restart JakWifi")
-                    }
-                }
-            }
-            actionResult?.let { msg ->
-                Spacer(Modifier.height(8.dp))
-                Text(msg, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
-        }
-    }
 
     if (showWanRestartConfirm) {
         AlertDialog(
@@ -2843,17 +2757,17 @@ fun InterfaceTabContent(prefs: Prefs) {
                         showWanRestartConfirm = false
                         scope.launch {
                             try {
-                                val msg = LuciClient(prefs).controlWan("restart")
-                                actionResult = msg
+                                val msg = withContext(Dispatchers.IO) { LuciClient(prefs).controlWan("restart") }
+                                actionMessage = msg
                                 refreshTick++
-                            } catch (_: Exception) {
-                                actionResult = null
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                error = "Gagal restart WAN: ${e.message}"
                             }
                         }
                     },
-                    colors = ButtonDefaults.textButtonColors(
-                        contentColor = com.remotwrt.bot.ui.theme.RemotRed
-                    )
+                    colors = ButtonDefaults.textButtonColors(contentColor = com.remotwrt.bot.ui.theme.RemotRed)
                 ) { Text("Restart") }
             },
             dismissButton = {
@@ -2873,17 +2787,17 @@ fun InterfaceTabContent(prefs: Prefs) {
                         showWanStopConfirm = false
                         scope.launch {
                             try {
-                                val msg = LuciClient(prefs).controlWan("stop")
-                                actionResult = msg
+                                val msg = withContext(Dispatchers.IO) { LuciClient(prefs).controlWan("stop") }
+                                actionMessage = msg
                                 refreshTick++
-                            } catch (_: Exception) {
-                                actionResult = null
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                error = "Gagal stop WAN: ${e.message}"
                             }
                         }
                     },
-                    colors = ButtonDefaults.textButtonColors(
-                        contentColor = com.remotwrt.bot.ui.theme.RemotRed
-                    )
+                    colors = ButtonDefaults.textButtonColors(contentColor = com.remotwrt.bot.ui.theme.RemotRed)
                 ) { Text("Hentikan") }
             },
             dismissButton = {
