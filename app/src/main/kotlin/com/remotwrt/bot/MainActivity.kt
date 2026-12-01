@@ -182,7 +182,7 @@ private fun MainScaffold(prefs: Prefs, onLogout: () -> Unit) {
                 BottomTab.DEVICES -> DevicesTabContent(prefs)
                 BottomTab.MEMORY -> MemoryTabContent(prefs)
                 BottomTab.ADGUARD -> AdguardTabContent(prefs)
-                BottomTab.LOGS -> LogsTabContent(prefs)
+                BottomTab.LOGS -> JakwifiLogTabContent(prefs)
                 BottomTab.SETTINGS -> SettingsTabContent(
                     prefs = prefs,
                     onLogout = onLogout,
@@ -200,7 +200,7 @@ private fun AppHeader(tab: BottomTab, activeBaseUrl: String) {
         BottomTab.DEVICES -> "Perangkat Jaringan" to "Kelola Device"
         BottomTab.MEMORY -> "Memori" to "Informasi Disk"
         BottomTab.ADGUARD -> "AdGuard Home" to "Filtering DNS"
-        BottomTab.LOGS -> "Log Sistem" to "logread router"
+        BottomTab.LOGS -> "JakWifi Auto-Login" to "jakwifi-autologin.sh"
         BottomTab.SETTINGS -> "Preferensi" to "Konfigurasi Aplikasi"
     }
     val domain = remember(activeBaseUrl) {
@@ -2372,10 +2372,14 @@ private fun DiskDetailRow(label: String, value: String, valueColor: Color = Colo
 }
 
 @Composable
-fun LogsTabContent(prefs: Prefs) {
+fun JakwifiLogTabContent(prefs: Prefs) {
     var logText by remember { mutableStateOf<String?>(null) }
+    var isEnabled by remember { mutableStateOf<Boolean?>(null) }
+    var isRunning by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
+    var actionMessage by remember { mutableStateOf<String?>(null) }
     var loading by remember { mutableStateOf(false) }
+    var toggling by remember { mutableStateOf(false) }
     var refreshTick by remember { mutableStateOf(0) }
     var showRebootConfirm by remember { mutableStateOf(false) }
     var rebooting by remember { mutableStateOf(false) }
@@ -2384,18 +2388,21 @@ fun LogsTabContent(prefs: Prefs) {
 
     suspend fun reload() {
         loading = true
-        withContext(Dispatchers.IO) {
-            try {
-                val result = LuciClient(prefs).fetchSystemLog()
-                withContext(Dispatchers.Main) {
-                    logText = result
-                    error = null
-                }
-            } catch (e: Exception) {
-                withContext(Dispatchers.Main) { error = "Gagal memuat log: ${e.message}" }
+        try {
+            val result = withContext(Dispatchers.IO) {
+                LuciClient(prefs).fetchJakwifiLog()
             }
+            logText = result.log
+            isEnabled = result.enabled
+            isRunning = result.running
+            error = null
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            error = "Gagal memuat log JakWifi: ${e.message}"
+        } finally {
+            loading = false
         }
-        loading = false
     }
 
     LaunchedEffect(refreshTick) { reload() }
@@ -2408,11 +2415,112 @@ fun LogsTabContent(prefs: Prefs) {
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Text("Log Sistem (logread)", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-            IconButton(onClick = { refreshTick++ }) {
+            Text("JakWifi Auto-Login Log", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+            IconButton(onClick = { refreshTick++ }, enabled = !loading) {
                 Icon(Icons.Filled.Refresh, contentDescription = "Refresh")
             }
         }
+
+        ElevatedCard(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp)
+        ) {
+            Column(modifier = Modifier.padding(12.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        val enabledState = isEnabled
+                        StatusPill(
+                            text = when (enabledState) {
+                                true -> "Aktif"
+                                false -> "Nonaktif"
+                                null -> "Memuat..."
+                            },
+                            color = when (enabledState) {
+                                true -> com.remotwrt.bot.ui.theme.RemotGreen
+                                false -> com.remotwrt.bot.ui.theme.RemotRed
+                                null -> MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                            pulsing = enabledState == true
+                        )
+                        if (enabledState != null) {
+                            Badge(
+                                text = if (isRunning) "Berjalan" else "Idle",
+                                color = if (isRunning) {
+                                    com.remotwrt.bot.ui.theme.RemotAmber
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                }
+                            )
+                        }
+                    }
+
+                    val currentlyEnabled = isEnabled == true
+                    Button(
+                        onClick = {
+                            val targetAction = if (currentlyEnabled) "disable" else "enable"
+                            toggling = true
+                            error = null
+                            actionMessage = null
+                            scope.launch {
+                                try {
+                                    val res = withContext(Dispatchers.IO) {
+                                        LuciClient(prefs).setJakwifiAutologin(targetAction)
+                                    }
+                                    isEnabled = res.enabled
+                                    isRunning = res.running
+                                    if (res.message.isNotBlank()) {
+                                        actionMessage = res.message
+                                    }
+                                    refreshTick++
+                                } catch (e: CancellationException) {
+                                    throw e
+                                } catch (e: Exception) {
+                                    error = "Gagal mengubah status: ${e.message}"
+                                } finally {
+                                    toggling = false
+                                }
+                            }
+                        },
+                        enabled = isEnabled != null && !toggling,
+                        colors = if (currentlyEnabled) {
+                            ButtonDefaults.buttonColors(containerColor = com.remotwrt.bot.ui.theme.RemotRed)
+                        } else {
+                            ButtonDefaults.buttonColors(containerColor = com.remotwrt.bot.ui.theme.RemotGreen)
+                        },
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
+                    ) {
+                        if (toggling) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.dp,
+                                color = Color.White
+                            )
+                            Spacer(Modifier.width(6.dp))
+                        }
+                        Text(if (currentlyEnabled) "Nonaktifkan" else "Aktifkan")
+                    }
+                }
+
+                actionMessage?.let {
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        it,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        }
+
+        Spacer(Modifier.height(8.dp))
 
         error?.let {
             Text(
