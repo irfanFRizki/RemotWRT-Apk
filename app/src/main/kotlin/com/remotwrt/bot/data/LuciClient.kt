@@ -13,6 +13,18 @@ import java.util.concurrent.TimeUnit
 class LuciAuthException(message: String) : Exception(message)
 class LuciActionException(message: String) : Exception(message)
 
+data class JakwifiLogStatus(
+    val log: String,
+    val enabled: Boolean,
+    val running: Boolean
+)
+
+data class JakwifiAutologinResult(
+    val enabled: Boolean,
+    val running: Boolean,
+    val message: String
+)
+
 /**
  * Talks to the stock LuCI login page and to the JSON endpoints exposed by
  * luci-app-remotbot (status, devices, device_action). LuCI's classic auth
@@ -179,6 +191,8 @@ class LuciClient(private val prefs: Prefs) {
     private fun disksUrl() = "${prefs.baseUrl}/cgi-bin/luci/admin/services/remotbot/disks"
     private fun rebootUrl() = "${prefs.baseUrl}/cgi-bin/luci/admin/services/remotbot/reboot"
     private fun logsUrl() = "${prefs.baseUrl}/cgi-bin/luci/admin/services/remotbot/logs"
+    private fun jakwifiLogUrl() = "${prefs.baseUrl}/cgi-bin/luci/admin/services/remotbot/jakwifi_log"
+    private fun jakwifiAutologinUrl() = "${prefs.baseUrl}/cgi-bin/luci/admin/services/remotbot/jakwifi_autologin"
     private fun adguardOverviewUrl() = "${prefs.baseUrl}/cgi-bin/luci/admin/services/remotbot/adguard_overview"
     private fun adguardProtectionUrl() = "${prefs.baseUrl}/cgi-bin/luci/admin/services/remotbot/adguard_protection"
     private fun adguardQuerylogUrl() = "${prefs.baseUrl}/cgi-bin/luci/admin/services/remotbot/adguard_querylog"
@@ -411,6 +425,35 @@ class LuciClient(private val prefs: Prefs) {
             throw LuciActionException(json.optString("error", "Gagal memuat log"))
         }
         return json.optString("log", "")
+    }
+
+    /** Fetches /tmp/jakwifi_autologin.log and current JakWifi auto-login status. */
+    fun fetchJakwifiLog(): JakwifiLogStatus {
+        val json = withSession { getRaw(jakwifiLogUrl()) }
+        if (!json.optBoolean("ok", false)) {
+            throw LuciActionException(json.optString("error", "Gagal memuat log JakWifi"))
+        }
+        return JakwifiLogStatus(
+            log = json.optString("log", ""),
+            enabled = json.optBoolean("enabled", false),
+            running = json.optBoolean("running", false)
+        )
+    }
+
+    /** Enables or disables the JakWifi auto-login cron job ([action] = "enable" | "disable"). */
+    fun setJakwifiAutologin(action: String): JakwifiAutologinResult {
+        val form = FormBody.Builder()
+            .add("action", action)
+            .build()
+        val json = withSession { postRaw(jakwifiAutologinUrl(), form) }
+        if (!json.optBoolean("ok", false)) {
+            throw LuciActionException(json.optString("error", "Gagal mengubah status JakWifi auto-login"))
+        }
+        return JakwifiAutologinResult(
+            enabled = json.optBoolean("enabled", false),
+            running = json.optBoolean("running", false),
+            message = json.optString("message", "")
+        )
     }
 
     fun registerFcmToken(token: String) {
