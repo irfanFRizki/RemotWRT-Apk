@@ -110,12 +110,13 @@ class LuciClient(private val prefs: Prefs) {
             throw LuciAuthException("Username dan password wajib diisi.")
         }
         val newCookie = authenticate(normalized, username, password, loginHttp, http)
-        prefs.setEndpointUrl(endpoint, normalized)
-        prefs.activeEndpoint = endpoint
-        prefs.baseUrl = normalized
-        prefs.username = username
-        prefs.password = password
-        prefs.cookie = newCookie
+        prefs.saveActiveConnection(
+            endpoint = endpoint,
+            normalizedUrl = normalized,
+            username = username,
+            password = password,
+            cookie = newCookie
+        )
     }
 
     private fun isJsonPayload(trimmed: String): Boolean {
